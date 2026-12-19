@@ -1,6 +1,8 @@
 ﻿using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Windows;
@@ -9,21 +11,29 @@ using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using Hardcodet.Wpf.TaskbarNotification;
+using Microsoft.Win32;
+using Brush = System.Drawing.Brush;
+using Color = System.Drawing.Color;
 using Image = System.Windows.Controls.Image;
 
 namespace LnkMenu;
 
 public class AppSettings
 {
-    public string ShortcutsRootPath { get; set; } = @"c:\Projects\LnkMenu\MenuData";
+    public string ShortcutsRootPath { get; set; } = @"MenuData";
     public bool ShowShortcutIcons { get; set; } = true;
 }
 
 public partial class App
 {
     private readonly string _settingsFilePath = Path.Combine(AppContext.BaseDirectory, "settings.json");
+    private bool _currentIsLightTheme;
+    private Icon? _customTrayIcon;
     private AppSettings _settings = new();
     private TaskbarIcon? _trayIcon;
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool DestroyIcon(IntPtr hIcon);
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -35,16 +45,103 @@ public partial class App
         var contextMenu = new ContextMenu();
         contextMenu.Opened += ContextMenu_Opened;
 
+        _currentIsLightTheme = IsWindowsTaskbarLight();
+        _customTrayIcon = CreateHamburgerTrayIcon(_currentIsLightTheme);
+
         _trayIcon = new TaskbarIcon
         {
             ToolTipText = "Меню ярлыков (ЛКМ — открыть папку)",
-            Icon = SystemIcons.Application,
+            Icon = _customTrayIcon,
             ContextMenu = contextMenu,
             MenuActivation = PopupActivationMode.RightClick
         };
 
-        // Открытие корневой папки в Проводнике по ЛКМ
         _trayIcon.TrayLeftMouseUp += (_, _) => OpenRootFolderInExplorer();
+
+        // Подписываемся на изменение системных настроек (в т.ч. смены темы Windows)
+        SystemEvents.UserPreferenceChanged += SystemEvents_UserPreferenceChanged;
+    }
+
+    private void SystemEvents_UserPreferenceChanged(object sender, UserPreferenceChangedEventArgs e)
+    {
+        if (e.Category != UserPreferenceCategory.General || _trayIcon == null) return;
+
+        var newIsLightTheme = IsWindowsTaskbarLight();
+        if (newIsLightTheme == _currentIsLightTheme) return;
+
+        _currentIsLightTheme = newIsLightTheme;
+
+        // Обновляем UI-элемент строго в основном потоке приложения
+        Dispatcher.Invoke(() =>
+        {
+            var oldIcon = _customTrayIcon;
+            _customTrayIcon = CreateHamburgerTrayIcon(_currentIsLightTheme);
+            _trayIcon.Icon = _customTrayIcon;
+            oldIcon?.Dispose();
+        });
+    }
+
+    private static Icon CreateHamburgerTrayIcon(bool isLightTaskbar)
+    {
+        const int size = 32;
+        using var bitmap = new Bitmap(size, size);
+        using var g = Graphics.FromImage(bitmap);
+
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.Clear(Color.Transparent);
+
+        var iconColor = isLightTaskbar ? Color.FromArgb(24, 24, 24) : Color.White;
+        using Brush brush = new SolidBrush(iconColor);
+
+        const float marginX = 4f;
+        const float width = size - marginX * 2;
+        const float barHeight = 3.2f;
+        const float radius = barHeight / 2f;
+        float[] yPositions = [7f, 14.4f, 21.8f];
+
+        foreach (var y in yPositions)
+        {
+            using var path = CreateRoundedRectPath(marginX, y, width, barHeight, radius);
+            g.FillPath(brush, path);
+        }
+
+        var hIcon = bitmap.GetHicon();
+        try
+        {
+            using var tempIcon = Icon.FromHandle(hIcon);
+            return (Icon)tempIcon.Clone();
+        }
+        finally
+        {
+            DestroyIcon(hIcon);
+        }
+    }
+
+    private static GraphicsPath CreateRoundedRectPath(float x, float y, float width, float height, float radius)
+    {
+        var path = new GraphicsPath();
+        var diameter = radius * 2;
+        path.AddArc(x, y, diameter, diameter, 180, 90);
+        path.AddArc(x + width - diameter, y, diameter, diameter, 270, 90);
+        path.AddArc(x + width - diameter, y + height - diameter, diameter, diameter, 0, 90);
+        path.AddArc(x, y + height - diameter, diameter, diameter, 90, 90);
+        path.CloseFigure();
+        return path;
+    }
+
+    private static bool IsWindowsTaskbarLight()
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(
+                @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+            var value = key?.GetValue("SystemUsesLightTheme");
+            return value is 1;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private void LoadSettings()
@@ -63,7 +160,6 @@ public partial class App
         }
         catch
         {
-            // При ошибке чтения/парсинга JSON используем настройки по умолчанию
             _settings = new AppSettings();
         }
     }
@@ -73,7 +169,7 @@ public partial class App
         var options = new JsonSerializerOptions
         {
             WriteIndented = true,
-            Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping // Чтобы кириллица в путях сохранялась читаемо
+            Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
         };
         var json = JsonSerializer.Serialize(_settings, options);
         File.WriteAllText(_settingsFilePath, json);
@@ -107,7 +203,6 @@ public partial class App
     {
         if (sender is not ContextMenu menu) return;
 
-        // Перечитываем настройки при каждом открытии меню (изменения применяются на лету)
         LoadSettings();
         menu.Items.Clear();
 
@@ -126,7 +221,6 @@ public partial class App
 
         try
         {
-            // 1. Подпапки
             var subDirectories = Directory.GetDirectories(directoryPath)
                 .OrderBy(Path.GetFileName, StringComparer.Ordinal);
 
@@ -142,7 +236,6 @@ public partial class App
                 if (subMenuItem.Items.Count > 0) targetItems.Add(subMenuItem);
             }
 
-            // 2. Ярлыки (*.lnk)
             var lnkFiles = Directory.GetFiles(directoryPath, "*.lnk")
                 .OrderBy(Path.GetFileNameWithoutExtension, StringComparer.Ordinal);
 
@@ -187,7 +280,7 @@ public partial class App
                 Int32Rect.Empty,
                 BitmapSizeOptions.FromEmptyOptions()
             );
-            bitmapSource.Freeze(); // Освобождаем ресурсы и оптимизируем отрисовку в WPF
+            bitmapSource.Freeze();
             return bitmapSource;
         }
         catch
@@ -219,7 +312,10 @@ public partial class App
 
     protected override void OnExit(ExitEventArgs e)
     {
+        // Обязательно отписываемся от статического системного события
+        SystemEvents.UserPreferenceChanged -= SystemEvents_UserPreferenceChanged;
         _trayIcon?.Dispose();
+        _customTrayIcon?.Dispose();
         base.OnExit(e);
     }
 }
